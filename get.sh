@@ -19,6 +19,7 @@ DOCKER_PASSWORD="${DOCKER_PASSWORD:-}"     # optional; for registry mirror auth
 DOCKER_USERNAME="${DOCKER_USERNAME:-}"     # optional; for registry mirror auth
 IMAGE_REF="${IMAGE_REF:-}"                 # optional; OCI image ref for the agent
 KERNEL_REF="${KERNEL_REF:-}"               # optional; OCI image ref for the kernel
+EXTERNAL_TLS="${EXTERNAL_TLS:-false}"      # Set to "true" when a local proxy handles HTTPS for SAN (host[:port])
 SAN="${SAN:-}"                             # optional; Subject Alternative Name for TLS certs. Use when autodetection is failing. "" or "public" will use checkip.amazon.com to find IP. "egress" will make an outbound connection and capture the IP used (needed for private networks)
 
 # Set HOME only if not already set
@@ -29,6 +30,21 @@ fi
 # Basic checks (keep it simple)
 [ -n "$LICENSE" ] || { echo "LICENSE is required (export LICENSE=...)"; exit 1; }
 [ -n "$TOKEN" ]   || { echo "TOKEN is required (export TOKEN=...)"; exit 1; }
+
+LISTEN_ADDR="0.0.0.0:"
+if [ "$EXTERNAL_TLS" = "true" ]; then
+  case "${SAN,,}" in
+    ""|public|egress|*/*|*[[:space:]]*) echo "EXTERNAL_TLS requires SAN=host[:port]"; exit 1 ;;
+  esac
+  if [ -e "$HOME/.actuated/agent-cert.pem" ]; then
+    echo "EXTERNAL_TLS conflicts with existing $HOME/.actuated/agent-cert.pem"
+    exit 1
+  fi
+  LISTEN_ADDR="127.0.0.1:"
+elif [ "$EXTERNAL_TLS" != "false" ]; then
+  echo "EXTERNAL_TLS must be true or false"
+  exit 1
+fi
 
 # ---------- Write license ----------
 mkdir -p "${HOME}/.actuated"
@@ -107,29 +123,29 @@ fi
 
 # ---------- Enroll and install service ----------
 echo "[+] Enrolling agent"
+ENROLL_ARGS=(--token "$TOKEN" --home "$HOME" --san "$SAN")
 if [ -n "$ENDPOINT" ]; then
-  sudo -E agent csr        --token "$TOKEN" --endpoint "$ENDPOINT" --home "$HOME" --san "$SAN"
-  sudo -E agent autoenroll --token "$TOKEN" --endpoint "$ENDPOINT" --labels "$LABELS" --home "$HOME" --san "$SAN"
-else
-  sudo -E agent csr        --token "$TOKEN" --home "$HOME" --san "$SAN"
-  sudo -E agent autoenroll --token "$TOKEN" --labels "$LABELS" --home "$HOME" --san "$SAN"
+  ENROLL_ARGS+=(--endpoint "$ENDPOINT")
 fi
+if [ "$EXTERNAL_TLS" = "false" ]; then
+  sudo -E agent csr "${ENROLL_ARGS[@]}"
+fi
+sudo -E agent autoenroll "${ENROLL_ARGS[@]}" --labels "$LABELS"
 
 echo "[+] Installing/starting system service"
 if [ -n "$IMAGE_REF" ] || [ -n "$KERNEL_REF" ]; then
   echo "[=] Using custom image/kernel references"
-  sudo -E agent install-service --image-ref "$IMAGE_REF" --kernel-ref "$KERNEL_REF" --listen-addr "0.0.0.0:"
+  sudo -E agent install-service --image-ref "$IMAGE_REF" --kernel-ref "$KERNEL_REF" --listen-addr "$LISTEN_ADDR"
 else
   echo "[=] Using default image/kernel references"
-  sudo -E agent install-service --listen-addr "0.0.0.0:"
+  sudo -E agent install-service --listen-addr "$LISTEN_ADDR"
 fi
 
 # If we're in GCP, then SSDs are erased/wiped on every reboot.
 # Create a systemd service to run /usr/local/bin/reset-pool.sh on
 # boot, making sure we capture VM_DEV
 
-GCP_TEST="$(curl -s --connect-timeout 0.1 -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/hostname 2>/dev/null | head -n1)"
-if [ $? -eq 0 ] && [ -n "$GCP_TEST" ]; then
+if GCP_TEST="$(curl -s --connect-timeout 0.1 -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/hostname 2>/dev/null | head -n1)" && [ -n "$GCP_TEST" ]; then
   if [ -n "$VM_DEV" ]; then
     echo "[+] Detected GCP environment; installing reset-pool.service for ($VM_DEV)"
 
@@ -168,4 +184,6 @@ echo "   HOME:   ${HOME}"
 if [ ! "$SKIP_REGISTRY" == "true" ]; then
   echo "   REGISTRY MIRROR: OK."
 fi
-[ -n "$ENDPOINT" ] && echo "   Endpoint: ${ENDPOINT}"
+if [ -n "$ENDPOINT" ]; then
+  echo "   Endpoint: ${ENDPOINT}"
+fi
